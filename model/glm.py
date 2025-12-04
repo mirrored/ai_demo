@@ -10,7 +10,7 @@ class GLMModel(BaseLLM):
     
     def __init__(self, 
                  model_name: str = 'glm-4.6',
-                 system_prompt: str = "你是一个有用的助手",
+                 system_prompt: str = "你是一个有用的助手，除非特别要求，否则尽量简短回答",
                  temperature: float = 0.7,
                  max_tokens: int = 100000,
                  timeout: int = 30):

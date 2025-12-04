@@ -437,7 +437,7 @@ class RealTimeVAD:
         self.vad_processor = vad_processor
         self.sample_rate = vad_processor.sample_rate
         self.buffer_duration = buffer_duration
-        self.buffer_size = int(buffer_duration * sample_rate)
+        self.buffer_size = int(buffer_duration * self.sample_rate)
         self.audio_buffer = np.array([])
         self.speech_detected = False
         self.speech_start_time = None

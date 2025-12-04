@@ -1,73 +1,55 @@
-# pcm_study1.py
+# main.py
 import numpy as np
 import time
+import sys
+import os
+
+# 获取当前文件的目录和父目录
+current_dir = os.path.dirname(os.path.abspath(__file__))
+parent_dir = os.path.dirname(current_dir)
+
+# 添加到Python路径
+if parent_dir not in sys.path:
+    sys.path.append(parent_dir)
 
 # 导入模块
-from tts_manager import TTSManager, TTSProvider
-from stt_manager import STTManager
-from audio_input import AudioInputManager, normalize_audio, trim_silence
-from vad_processor import VADManager, preprocess_audio_for_vad
-from vad_config import get_vad_config
+from tts.tts_manager import TTSManager, TTSProvider
+from speech.stt_manager import STTManager
+from input.audio_input import AudioInputManager, normalize_audio, trim_silence
+from vad.vad_processor import VADManager, preprocess_audio_for_vad
+from vad.vad_config import get_vad_config
 
-def process_audio_and_synthesize_speech(
-    audio_source,
-    input_type="pcm",
-    stt_engine="whisper",
-    stt_kwargs=None,
-    tts_provider="pyttsx3",
-    tts_kwargs=None,
-    vad_config=None,  # 新增：VAD配置
-    audio_preprocess: bool = True,  # 是否预处理音频
-    min_speech_duration: float = 0.5,  # 最小语音时长（秒）
-):
-    """
-    主处理函数：处理音频输入，进行VAD去噪，
-    使用语音转写引擎转写，并通过TTS播放转写结果。
-    
-    Args:
-        audio_source: 音频源，可以是文件路径或AudioInputManager实例
-        input_type: 输入类型 ("pcm", "wav", "mic")
-        stt_engine: STT引擎类型 ("whisper", "faster-whisper", "openai")
-        stt_kwargs: STT引擎的额外参数
-        tts_provider: TTS引擎 ("pyttsx3" 或 "edge-tts")
-        tts_kwargs: TTS引擎的额外参数
-        vad_config: VAD配置字典
-        audio_preprocess: 是否预处理音频
-        min_speech_duration: 最小语音时长（秒），过滤过短的语音段
-    """
-    # 1. 初始化音频输入
+
+def initialize_audio_input(audio_source, input_type="pcm", sample_rate=16000):
+    """初始化音频输入"""
     print(f"正在初始化音频输入，类型: {input_type}")
     
-    audio_input = None
     if isinstance(audio_source, str):
         # 如果是字符串，认为是文件路径
         audio_input = AudioInputManager(
             input_type=input_type,
             file_path=audio_source,
-            sample_rate=16000
+            sample_rate=sample_rate
         )
+    elif isinstance(audio_source, np.ndarray):
+        # 支持直接传入音频数组
+        audio_input = AudioInputManager(
+            input_type="pcm",
+            sample_rate=sample_rate
+        )
+        # 直接把 numpy 数据写进去，避免再次读取文件
+        audio_input.audio_input.audio_data = audio_source.astype(np.float32)
     elif isinstance(audio_source, AudioInputManager):
         # 如果已经是AudioInputManager实例，直接使用
         audio_input = audio_source
     else:
         raise ValueError("audio_source必须是文件路径或AudioInputManager实例")
     
-    input_info = audio_input.get_input_info()
-    print(f"音频输入信息: {input_info}")
-    
-    # 获取音频数据
-    print("正在获取音频数据...")
-    audio_np = audio_input.get_audio_data()
-    
-    if len(audio_np) == 0:
-        print("音频数据为空！")
-        return
-    
-    sample_rate = audio_input.audio_input.sample_rate
-    print(f"获取到音频数据，长度: {len(audio_np)} 采样点，"
-          f"时长: {len(audio_np)/sample_rate:.2f}秒")
-    
-    # 2. 音频预处理
+    return audio_input
+
+
+def preprocess_audio_data(audio_np, audio_preprocess=True):
+    """音频数据预处理"""
     if audio_preprocess:
         print("正在进行音频预处理...")
         if normalize_audio is not None:
@@ -80,7 +62,11 @@ def process_audio_and_synthesize_speech(
             removed_ratio = (original_length - len(audio_np)) / original_length if original_length > 0 else 0
             print(f"  去除静音完成，减少比例: {removed_ratio:.1%}")
     
-    # 3. 初始化VAD处理器
+    return audio_np
+
+
+def initialize_vad_processor(vad_config, sample_rate=16000):
+    """初始化VAD处理器"""
     print("\n正在初始化VAD处理器...")
     
     if vad_config is None:
@@ -98,7 +84,11 @@ def process_audio_and_synthesize_speech(
         print("尝试使用默认配置...")
         vad_manager = VADManager(vad_type="silero", sample_rate=sample_rate)
     
-    # 4. 进行VAD处理
+    return vad_manager, vad_config
+
+
+def perform_vad_processing(vad_manager, audio_np, vad_config, sample_rate, min_speech_duration=0.5):
+    """执行VAD处理"""
     print("\n开始语音活动检测(VAD)...")
     
     # 使用VAD处理器
@@ -114,7 +104,7 @@ def process_audio_and_synthesize_speech(
     
     if not timestamps:
         print("未检测到有效语音。")
-        return
+        return None, None
     
     print(f"VAD检测完成，找到 {len(timestamps)} 段语音")
     print(f"语音时长: {vad_result['speech_duration']:.2f}s / "
@@ -138,12 +128,16 @@ def process_audio_and_synthesize_speech(
                 combined_speech_audio = vad_manager.extract_speech_segments(audio_np, timestamps)
             else:
                 print("过滤后没有有效的语音段。")
-                return
+                return None, None
     
     print(f"合并后语音长度: {len(combined_speech_audio)} 采样点，"
           f"时长: {len(combined_speech_audio)/sample_rate:.2f}秒")
     
-    # 5. 初始化STT管理器
+    return combined_speech_audio, timestamps
+
+
+def initialize_stt_manager(stt_engine="whisper", stt_kwargs=None):
+    """初始化STT管理器"""
     print(f"\n正在初始化STT引擎: {stt_engine}")
     
     if stt_kwargs is None:
@@ -158,7 +152,11 @@ def process_audio_and_synthesize_speech(
         print("尝试使用默认whisper引擎...")
         stt_manager = STTManager(engine="whisper", model_name="base")
     
-    # 6. 初始化TTS管理器
+    return stt_manager
+
+
+def initialize_tts_manager(tts_provider="pyttsx3", tts_kwargs=None):
+    """初始化TTS管理器"""
     print(f"\n正在初始化TTS引擎: {tts_provider}")
     
     # 转换provider参数
@@ -190,31 +188,111 @@ def process_audio_and_synthesize_speech(
         print("尝试使用pyttsx3作为备用...")
         tts_manager = TTSManager(provider="pyttsx3", rate=150, volume=1.0)
     
+    return tts_manager
+
+
+def transcribe_speech(stt_manager, combined_speech_audio, stt_engine="whisper"):
+    """使用STT引擎进行语音转写"""
+    print("\n开始语音转写...")
+    start_time = time.time()
+    
+    # 根据不同的STT引擎传递不同的参数
+    if stt_engine == "whisper":
+        final_text = stt_manager.transcribe(
+            combined_speech_audio,
+            language='zh',
+            task='transcribe'
+        )
+    elif stt_engine == "faster-whisper":
+        # faster-whisper只需要language参数
+        final_text = stt_manager.transcribe(
+            combined_speech_audio,
+            language='zh'
+        )
+    else:  # openai或其他引擎
+        final_text = stt_manager.transcribe(
+            combined_speech_audio
+        )
+    
+    transcribe_time = time.time() - start_time
+    print(f"转写完成，耗时: {transcribe_time:.2f}秒")
+    
+    return final_text
+
+
+def synthesize_and_play_speech(tts_manager, text, label="识别结果"):
+    """合成并播放语音"""
+    print(f"\n准备播放{label}...")
+    tts_manager.speak(text)
+    return text
+
+
+def process_audio_and_synthesize_speech(
+    audio_source,
+    input_type="pcm",
+    stt_engine="whisper",
+    stt_kwargs=None,
+    tts_provider="pyttsx3",
+    tts_kwargs=None,
+    vad_config=None,
+    audio_preprocess: bool = True,
+    min_speech_duration: float = 0.5,
+):
+    """
+    主处理函数：处理音频输入，进行VAD去噪，
+    使用语音转写引擎转写，并通过TTS播放转写结果。
+    
+    Args:
+        audio_source: 音频源，可以是文件路径或AudioInputManager实例
+        input_type: 输入类型 ("pcm", "wav", "mic")
+        stt_engine: STT引擎类型 ("whisper", "faster-whisper", "openai")
+        stt_kwargs: STT引擎的额外参数
+        tts_provider: TTS引擎 ("pyttsx3" 或 "edge-tts")
+        tts_kwargs: TTS引擎的额外参数
+        vad_config: VAD配置字典
+        audio_preprocess: 是否预处理音频
+        min_speech_duration: 最小语音时长（秒），过滤过短的语音段
+    """
     try:
+        # 1. 初始化音频输入
+        audio_input = initialize_audio_input(audio_source, input_type)
+        input_info = audio_input.get_input_info()
+        print(f"音频输入信息: {input_info}")
+        
+        # 获取音频数据
+        print("正在获取音频数据...")
+        audio_np = audio_input.get_audio_data()
+        
+        if len(audio_np) == 0:
+            print("音频数据为空！")
+            return
+        
+        sample_rate = audio_input.audio_input.sample_rate
+        print(f"获取到音频数据，长度: {len(audio_np)} 采样点，"
+              f"时长: {len(audio_np)/sample_rate:.2f}秒")
+        
+        # 2. 音频预处理
+        audio_np = preprocess_audio_data(audio_np, audio_preprocess)
+        
+        # 3. 初始化VAD处理器
+        vad_manager, vad_config = initialize_vad_processor(vad_config, sample_rate)
+        
+        # 4. 进行VAD处理
+        combined_speech_audio, timestamps = perform_vad_processing(
+            vad_manager, audio_np, vad_config, sample_rate, min_speech_duration
+        )
+        
+        if combined_speech_audio is None:
+            return
+        
+        # 5. 初始化STT管理器
+        stt_manager = initialize_stt_manager(stt_engine, stt_kwargs)
+        
+        # 6. 初始化TTS管理器
+        tts_manager = initialize_tts_manager(tts_provider, tts_kwargs)
+        
         # 7. 使用STT引擎进行语音转写
-        print("\n开始语音转写...")
-        start_time = time.time()
-        
-        # 根据不同的STT引擎传递不同的参数
-        if stt_engine == "whisper":
-            final_text = stt_manager.transcribe(
-                combined_speech_audio,
-                language='zh',
-                task='transcribe'
-            )
-        elif stt_engine == "faster-whisper":
-            # faster-whisper只需要language参数
-            final_text = stt_manager.transcribe(
-                combined_speech_audio,
-                language='zh'
-            )
-        else:  # openai或其他引擎
-            final_text = stt_manager.transcribe(
-                combined_speech_audio
-            )
-        
-        transcribe_time = time.time() - start_time
-        print(f"转写完成，耗时: {transcribe_time:.2f}秒")
+        final_text = transcribe_speech(stt_manager, combined_speech_audio, stt_engine)
         
         # 8. 打印并播放转写结果
         print("\n" + "="*50)
@@ -223,8 +301,7 @@ def process_audio_and_synthesize_speech(
         print(final_text)
         
         # 将识别出的文字加入TTS播放队列
-        print("\n准备播放识别结果...")
-        tts_manager.speak(final_text)
+        synthesize_and_play_speech(tts_manager, final_text, "识别结果")
         
         # 9. 模拟后续大模型对话结果并播放
         print("\n模拟与大模型对话...")
@@ -232,7 +309,7 @@ def process_audio_and_synthesize_speech(
         print(f"[大模型回复] {mock_llm_response}")
         
         # 确保大模型回复被加入队列
-        tts_manager.speak(mock_llm_response)
+        synthesize_and_play_speech(tts_manager, mock_llm_response, "大模型回复")
         
         # 10. 等待所有TTS任务完成
         print("\n等待TTS播放完成...")
@@ -244,11 +321,13 @@ def process_audio_and_synthesize_speech(
         
     finally:
         # 11. 安全终止
-        tts_manager.stop()
-        if audio_input:
+        if 'tts_manager' in locals():
+            tts_manager.stop()
+        if 'audio_input' in locals():
             audio_input.stop()
     
     print("\n程序正常结束。")
+
 
 # 新增：实时VAD处理函数
 def process_realtime_audio_with_vad(
@@ -279,7 +358,7 @@ def process_realtime_audio_with_vad(
     )
     
     # 创建实时VAD处理器
-    from vad_processor import RealTimeVAD, VADManager
+    from vad.vad_processor import RealTimeVAD, VADManager
     vad_manager = VADManager(**vad_config)
     realtime_vad = RealTimeVAD(vad_manager.vad_processor, buffer_duration=1.0)
     
@@ -313,32 +392,35 @@ def process_realtime_audio_with_vad(
         print(f"录音完成，总时长: {len(audio_data)/sample_rate:.2f}秒")
         
         # 使用录音数据进行完整处理
-        kwargs['audio_source'] = audio_data
-        kwargs['input_type'] = 'mic'
-        kwargs['sample_rate'] = sample_rate
-        kwargs['vad_config'] = vad_config
-        
         process_audio_and_synthesize_speech(
-            audio_input,
-            **kwargs
+            audio_source=audio_data,  # 明确使用关键字参数
+            input_type='pcm',  # 使用pcm而不是mic，因为已经是数组数据了
+            vad_config=vad_config,
+            stt_engine=kwargs.get('stt_engine', 'faster-whisper'),
+            tts_provider=kwargs.get('tts_provider', 'edge-tts'),
+            tts_kwargs=kwargs.get('tts_kwargs', {}),
+            stt_kwargs=kwargs.get('stt_kwargs', {}),
+            audio_preprocess=kwargs.get('audio_preprocess', True),
+            min_speech_duration=kwargs.get('min_speech_duration', 0.5)
         )
+
 
 if __name__ == "__main__":
     # ============ 使用示例 ============
     
     # 示例1：使用PCM文件 + 默认VAD配置
-    print("示例1：处理PCM文件（默认VAD配置）")
-    process_audio_and_synthesize_speech(
-        audio_source="demo1.pcm",
-        input_type="pcm",
-        stt_engine="faster-whisper",
-        stt_kwargs={'model_name': 'base', 'device': 'cpu'},
-        tts_provider="edge-tts",
-        tts_kwargs={'voice': 'zh-CN-YunxiNeural', 'rate': '+0%'},
-        vad_config=get_vad_config("default"),
-        audio_preprocess=True,
-        min_speech_duration=0.5
-    )
+    # print("示例1：处理PCM文件（默认VAD配置）")
+    # process_audio_and_synthesize_speech(
+    #     audio_source="demo1.pcm",
+    #     input_type="pcm",
+    #     stt_engine="faster-whisper",
+    #     stt_kwargs={'model_name': 'base', 'device': 'cpu'},
+    #     tts_provider="edge-tts",
+    #     tts_kwargs={'voice': 'zh-CN-YunxiNeural', 'rate': '+0%'},
+    #     vad_config=get_vad_config("default"),
+    #     audio_preprocess=True,
+    #     min_speech_duration=0.5
+    # )
     
     # 示例2：使用敏感VAD配置
     # print("\n示例2：处理PCM文件（敏感VAD配置）")
@@ -364,12 +446,12 @@ if __name__ == "__main__":
     # )
     
     # 示例4：实时录音处理
-    # print("\n示例4：实时录音处理")
-    # process_realtime_audio_with_vad(
-    #     sample_rate=16000,
-    #     record_duration=10.0,
-    #     vad_config=get_vad_config("realtime"),
-    #     stt_engine="faster-whisper",
-    #     tts_provider="edge-tts",
-    #     tts_kwargs={'voice': 'zh-CN-XiaoyiNeural'}
-    # )
+    print("\n示例4：实时录音处理")
+    process_realtime_audio_with_vad(
+        sample_rate=16000,
+        record_duration=10.0,
+        vad_config=get_vad_config("realtime"),
+        stt_engine="faster-whisper",
+        tts_provider="edge-tts",
+        tts_kwargs={'voice': 'zh-CN-XiaoyiNeural'}
+    )
