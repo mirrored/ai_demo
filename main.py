@@ -3,6 +3,9 @@ import numpy as np
 import time
 import sys
 import os
+import threading
+import queue
+from typing import List
 
 # 获取当前文件的目录和父目录
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -329,80 +332,228 @@ def process_audio_and_synthesize_speech(
     print("\n程序正常结束。")
 
 
-# 新增：实时VAD处理函数
+def call_glm(prompt: str) -> str:
+    """
+    占位函数：把 prompt 发给 GLM-4.6 并返回模型回复字符串。
+    请把这里替换为你现有的 GLM-4.6 调用逻辑（阻塞调用即可）。
+    """
+    # TODO: 替换为你的 GLM-4.6 调用接口
+    # 示例 stub（回声）:
+    return "（GLM 回复示例）：" + prompt
+
+def _safe_text_contains_wakeword(text: str, wakeword: str = "小苏小苏") -> bool:
+    """简单且健壮的唤醒词匹配：去掉空白并做直接包含检测"""
+    if not text:
+        return False
+    txt = "".join(text.split()).lower()
+    ww = "".join(wakeword.split()).lower()
+    return ww in txt
+
 def process_realtime_audio_with_vad(
     sample_rate: int = 16000,
-    record_duration: float = 10.0,
+    record_duration: float = 3600.0,   # 运行时长（秒），默认长时间运行
     vad_config: dict = None,
-    **kwargs
+    stt_engine: str = "faster-whisper",
+    stt_kwargs: dict = None,
+    tts_provider: str = "edge-tts",
+    tts_kwargs: dict = None,
+    wakeword: str = "小苏小苏",
+    active_timeout: float = 12.0,      # 激活态无语音等待的超时时间（秒）
 ):
     """
-    实时录音并使用VAD处理
-    
-    Args:
-        sample_rate: 采样率
-        record_duration: 录音时长
-        vad_config: VAD配置
-        **kwargs: 其他参数
+    实时唤醒 + 对话主循环（替代旧实现）。
+    说明：本函数会长期运行，直到手动停止（Ctrl+C）。
     """
-    print(f"开始实时录音，时长: {record_duration}秒")
-    
+    print(f"[实时] 启动实时唤醒线程，采样率={sample_rate}Hz，record_duration={record_duration}s")
+
+    # 准备输入 / VAD / STT / TTS
     if vad_config is None:
         vad_config = get_vad_config("realtime")
-    
-    # 创建音频输入
+
+    # 初始化音频输入（麦克风）
     audio_input = AudioInputManager(
         input_type="mic",
         sample_rate=sample_rate,
-        chunk_duration=0.1  # 100ms块
+        chunk_duration=0.1
     )
-    
-    # 创建实时VAD处理器
+
+    # 初始化VAD 和 RealTimeVAD wrapper
     from vad.vad_processor import RealTimeVAD, VADManager
     vad_manager = VADManager(**vad_config)
     realtime_vad = RealTimeVAD(vad_manager.vad_processor, buffer_duration=1.0)
-    
-    print("开始录音，按Ctrl+C停止...")
-    
-    try:
-        audio_chunks = []
-        vad_results = []
-        
-        # 开始录音
-        def audio_callback(chunk):
-            audio_chunks.append(chunk)
-            
-            # 实时VAD处理
+
+    # 初始化 STT / TTS 管理器（保留现有初始化函数）
+    stt_manager = initialize_stt_manager(stt_engine, stt_kwargs or {})
+    tts_manager = initialize_tts_manager(tts_provider, tts_kwargs or {})
+
+    # 状态机
+    STATE_WAITING = "waiting"
+    STATE_ACTIVE = "active"
+    state = STATE_WAITING
+    last_activity_ts = 0.0
+
+    # 用于收集当前语音段的缓冲（由回调写）
+    chunk_lock = threading.Lock()
+    current_segment_chunks: List[np.ndarray] = []
+
+    # 队列用于把已完结的语音段发给工作线程处理（转写/LLM/TTS）
+    segment_queue: "queue.Queue[np.ndarray]" = queue.Queue()
+
+    stop_flag = threading.Event()
+
+    # 工作线程：消费已结束的语音段并处理
+    def worker_thread():
+        nonlocal state, last_activity_ts
+        while not stop_flag.is_set():
+            try:
+                segment_audio = segment_queue.get(timeout=0.5)
+            except queue.Empty:
+                # 检查是否要因为超时切回等待状态
+                if state == STATE_ACTIVE and (time.time() - last_activity_ts) > active_timeout:
+                    print("[状态] 激活态超时，无新语音，回到等待唤醒")
+                    state = STATE_WAITING
+                continue
+
+            if segment_audio is None:
+                continue
+
+            # 转写（阻塞）
+            try:
+                # 你已有的 STTManager 接口：transcribe(audio_np, ...)
+                # faster-whisper 可能需要 (audio, language='zh', task='transcribe')
+                if stt_engine == "whisper":
+                    text = stt_manager.transcribe(segment_audio, language='zh', task='transcribe')
+                else:
+                    text = stt_manager.transcribe(segment_audio, language='zh')
+            except Exception as e:
+                print(f"[错误] STT 转写失败: {e}")
+                text = ""
+
+            print(f"[转写结果] {text}")
+
+            # 状态：等待唤醒态 -> 检测唤醒词
+            if state == STATE_WAITING:
+                if _safe_text_contains_wakeword(text, wakeword):
+                    print("[唤醒] 检测到唤醒词，进入激活态")
+                    state = STATE_ACTIVE
+                    last_activity_ts = time.time()
+
+                    # 播放“我在”
+                    try:
+                        tts_manager.speak("我在")
+                        # 不阻塞 worker；如果你的 TTSManager.speak 会阻塞，考虑把它放到新的线程中
+                    except Exception as e:
+                        print(f"[错误] TTS 播放“我在”失败: {e}")
+                else:
+                    # 没唤醒，忽略
+                    print("[等待] 未检测到唤醒词")
+                continue
+
+            # 状态：激活态 -> 发送给 LLM
+            if state == STATE_ACTIVE:
+                last_activity_ts = time.time()
+
+                # 将转写后的文本发给 LLM，得到回复
+                try:
+                    llm_reply = call_glm(text)
+                except Exception as e:
+                    print(f"[错误] 调用 LLM 失败: {e}")
+                    llm_reply = "抱歉，我处理时出错了。"
+
+                print(f"[GLM 回复] {llm_reply}")
+
+                # TTS 播放 LLM 回复（不在主线程阻塞）
+                try:
+                    tts_manager.speak(llm_reply)
+                except Exception as e:
+                    print(f"[错误] TTS 播放失败: {e}")
+
+                # 继续保持激活态（直到超时）
+                continue
+
+        print("[worker] 停止")
+
+    # 音频回调（来自 AudioInputManager）
+    def audio_callback(chunk: np.ndarray):
+        """
+        1) 实时传 chunk 给 realtime_vad.process_chunk，得到 {has_speech, end_of_speech, ...}
+        2) 如果 has_speech -> 把 chunk 加入 current_segment_chunks
+        3) 如果 end_of_speech -> 把当前段合并后放入 segment_queue，并清空缓冲
+        """
+        nonlocal current_segment_chunks
+
+        try:
             result = realtime_vad.process_chunk(chunk)
-            vad_results.append(result)
-            
-            if result['has_speech']:
-                print(f"检测到语音，时长: {result['speech_duration']:.2f}s")
-        
+        except Exception as e:
+            # 如果VAD处理抛错，直接丢弃本块
+            print(f"[VAD错误] {e}")
+            return
+
+        has_speech = bool(result.get("has_speech", False))
+        end_of_speech = bool(result.get("end_of_speech", False) or result.get("is_final", False))
+
+        if has_speech:
+            with chunk_lock:
+                current_segment_chunks.append(chunk)
+
+        if end_of_speech:
+            # 合并当前段并排入队列处理
+            with chunk_lock:
+                if current_segment_chunks:
+                    try:
+                        seg = np.concatenate(current_segment_chunks)
+                    except Exception:
+                        # 如果只有一个 chunk，直接用它
+                        if len(current_segment_chunks) == 1:
+                            seg = current_segment_chunks[0]
+                        else:
+                            seg = np.concatenate([np.asarray(c) for c in current_segment_chunks if c is not None])
+                    current_segment_chunks = []
+                    print(f"[VAD] 语音段结束，长度 {len(seg)} 采样点，排入处理队列")
+                    segment_queue.put(seg)
+                else:
+                    # 没缓冲但 VAD 说结束，忽略
+                    pass
+
+    # 启动 worker
+    worker = threading.Thread(target=worker_thread, daemon=True)
+    worker.start()
+
+    # 启动麦克风输入
+    try:
         audio_input.start(callback=audio_callback)
-        time.sleep(record_duration)
-        
+        print("[麦克风] 已启动，开始监听（按 Ctrl+C 停止）")
+        start_ts = time.time()
+        # 主循环：运行 record_duration 秒或直到 KeyboardInterrupt
+        while True:
+            time.sleep(0.5)
+            if 0 < record_duration < (time.time() - start_ts):
+                print("[主] 达到预设运行时长，停止。")
+                break
     except KeyboardInterrupt:
-        print("\n用户中断录音")
+        print("\n[用户] KeyboardInterrupt，停止所有服务...")
     finally:
-        audio_input.stop()
-    
-    if audio_chunks:
-        audio_data = np.concatenate(audio_chunks)
-        print(f"录音完成，总时长: {len(audio_data)/sample_rate:.2f}秒")
-        
-        # 使用录音数据进行完整处理
-        process_audio_and_synthesize_speech(
-            audio_source=audio_data,  # 明确使用关键字参数
-            input_type='pcm',  # 使用pcm而不是mic，因为已经是数组数据了
-            vad_config=vad_config,
-            stt_engine=kwargs.get('stt_engine', 'faster-whisper'),
-            tts_provider=kwargs.get('tts_provider', 'edge-tts'),
-            tts_kwargs=kwargs.get('tts_kwargs', {}),
-            stt_kwargs=kwargs.get('stt_kwargs', {}),
-            audio_preprocess=kwargs.get('audio_preprocess', True),
-            min_speech_duration=kwargs.get('min_speech_duration', 0.5)
-        )
+        # 停止流程
+        stop_flag.set()
+        try:
+            audio_input.stop()
+        except Exception:
+            pass
+        # 放一个空任务以便 worker 快速退出
+        try:
+            segment_queue.put(None)
+        except Exception:
+            pass
+        # 等待 worker 结束
+        worker.join(timeout=2.0)
+        # 停止 TTS
+        try:
+            tts_manager.wait_all()
+            tts_manager.stop()
+        except Exception:
+            pass
+
+    print("[主] 实时唤醒服务已退出。")
 
 
 if __name__ == "__main__":
