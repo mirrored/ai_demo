@@ -16,6 +16,45 @@ parent_dir = os.path.dirname(current_dir)
 if parent_dir not in sys.path:
     sys.path.append(parent_dir)
 
+from tts.manager import TTSManager, TTSProvider
+
+
+def initialize_tts_manager(tts_provider="pyttsx3", tts_kwargs=None):
+    """初始化TTS管理器"""
+    print(f"\n正在初始化TTS引擎: {tts_provider}")
+    
+    # 转换provider参数
+    if tts_provider.lower() in ["pyttsx3", "ttsx3"]:
+        provider = TTSProvider.PYTTSX3
+    elif tts_provider.lower() in ["edge", "edge-tts"]:
+        provider = TTSProvider.EDGE_TTS
+    else:
+        raise ValueError(f"不支持的TTS提供者: {tts_provider}")
+    
+    # 设置默认参数
+    if tts_kwargs is None:
+        tts_kwargs = {}
+    
+    # 根据provider设置不同的默认参数
+    if provider == TTSProvider.PYTTSX3:
+        tts_kwargs.setdefault('rate', 150)
+        tts_kwargs.setdefault('volume', 1.0)
+    elif provider == TTSProvider.EDGE_TTS:
+        tts_kwargs.setdefault('voice', 'zh-CN-XiaoyiNeural')
+        tts_kwargs.setdefault('rate', '+0%')
+        tts_kwargs.setdefault('use_pyaudio', True)
+    
+    # 创建TTS管理器实例
+    try:
+        tts_manager = TTSManager(provider=tts_provider, **tts_kwargs)
+    except Exception as e:
+        print(f"TTS初始化失败: {e}")
+        print("尝试使用pyttsx3作为备用...")
+        tts_manager = TTSManager(provider="pyttsx3", rate=150, volume=1.0)
+    
+    return tts_manager
+
+
 class ChatApp:
     """聊天应用"""
     
@@ -179,10 +218,11 @@ class SimpleChat:
     
     def __init__(self):
         self.model = ModelFactory.create_model(
-            model_type='glm',
-            system_prompt='你是一个智能聊天助手'
+            model_type='deepseek',
+            system_prompt='你是一个智能聊天助手，除非有要求，否则尽量简短回答。'
         )
         self.history = []
+        self.tts_manager = initialize_tts_manager("edge-tts", {'voice': 'zh-CN-YunxiNeural'})
     
     def run(self):
         """运行简单聊天"""
@@ -211,7 +251,7 @@ class SimpleChat:
                 self.history.append(("user", user_input))
                 
                 # 获取AI响应
-                self._get_ai_response(user_input)
+                self._get_ai_response_stream(user_input)
                 
             except KeyboardInterrupt:
                 print("\n\n对话结束")
@@ -219,22 +259,79 @@ class SimpleChat:
             except Exception as e:
                 print(f"错误: {e}")
     
-    def _get_ai_response(self, user_input: str):
-        """获取AI响应"""
+    def _get_ai_response_stream(self, user_input: str):
+        """流式获取AI响应，逐句处理"""
         print("助手: ", end='', flush=True)
+        
+        # 重置模型中的句子管理器
+        self.model.reset_sentence_manager()
         
         # 使用流式输出
         try:
-            response = self.model.ask(user_input, stream=True)
+            # 创建线程来获取响应
+            import threading
             
-            if response:
-                self.history.append(("assistant", response))
+            full_response = ""
+            error_occurred = False
+            
+            def ask_in_thread():
+                nonlocal full_response, error_occurred
+                try:
+                    full_response = self.model.ask(user_input, stream=True)
+                except Exception as e:
+                    print(f"模型请求错误: {e}")
+                    error_occurred = True
+            
+            # 启动线程
+            ask_thread = threading.Thread(target=ask_in_thread)
+            ask_thread.daemon = True
+            ask_thread.start()
+            
+            # 主线程中逐句获取并打印
+            printed_sentences = []
+            
+            # 等待线程结束或超时
+            max_wait_time = 60  # 最大等待时间30秒
+            start_time = time.time()
+            
+            while (ask_thread.is_alive() or self.model.has_more_sentences()) and not error_occurred:
+                # 按顺序获取句子
+                sentence = self.model.get_next_sentence_in_order()
+                if sentence and sentence not in printed_sentences:
+                    print(sentence, end='\n', flush=True)
+                    self.tts_manager.speak(sentence)
+                    printed_sentences.append(sentence)
+                
+                # 检查是否超时
+                if time.time() - start_time > max_wait_time:
+                    print("\n（响应超时）")
+                    break
+                
+                # 短暂休眠避免CPU占用过高
+                time.sleep(0.05)
+            
+            # 等待线程结束
+            ask_thread.join(timeout=2)
+            
+            # 获取可能遗漏的句子
+            while self.model.has_more_sentences() and not error_occurred:
+                sentence = self.model.get_next_sentence_in_order()
+                if sentence and sentence not in printed_sentences:
+                    print(sentence, end=' ', flush=True)
+                    printed_sentences.append(sentence)
+            
+            if full_response and not error_occurred:
+                self.history.append(("assistant", full_response))
                 print()  # 换行
+            elif error_occurred:
+                print("（请求出错）")
             else:
                 print("（无响应）")
                 
         except Exception as e:
-            print(f"错误: {e}")
+            print(f"\n错误: {e}")
+            import traceback
+            traceback.print_exc()
     
     def _show_history(self):
         """显示对话历史"""

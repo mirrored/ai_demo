@@ -85,32 +85,52 @@ class BaseLLM(ABC):
             response = self._create_completion(messages, stream=True)
             if response is None:
                 raise ValueError("API返回空响应")
-                
+            
+            # 检查response是否真的是可迭代的响应对象
+            # 有些API在出错时可能返回错误对象而不是响应流
+            if hasattr(response, 'error'):
+                error_msg = getattr(response, 'error', {}).get('message', '未知错误')
+                raise Exception(f"API返回错误: {error_msg}")
+            
             full_response = ""
             buffer = ""
             self.sentence_manager.clear()  # 清空之前的句子
             
-            for chunk in response:
-                try:
-                    delta = self._extract_content_from_chunk(chunk)
-                    if delta is None:
-                        continue
-                    
-                    print(delta, end='', flush=True)
-                    full_response += delta
-                    buffer += delta
-                    
-                    # 分离出完整句子
-                    complete_sentences, buffer = split_stream_text(buffer)
-                    
-                    # 存入句子管理器
-                    for sentence in complete_sentences:
-                        self.sentence_manager.add(sentence)
+            try:
+                for chunk in response:
+                    try:
+                        delta = self._extract_content_from_chunk(chunk)
+                        if delta is None:
+                            continue
                         
-                except Exception as e:
-                    error_msg = f"处理流式数据块时出错: {str(e)}"
-                    self._handle_error(error_msg, e)
-                    # 继续处理下一个chunk，而不是中断整个流
+                        # 不再直接打印，而是存储到缓冲区
+                        full_response += delta
+                        buffer += delta
+                        
+                        # 分离出完整句子
+                        complete_sentences, buffer = split_stream_text(buffer)
+                        
+                        # 存入句子管理器
+                        for sentence in complete_sentences:
+                            self.sentence_manager.add(sentence)
+                            
+                    except Exception as e:
+                        error_msg = f"处理流式数据块时出错: {str(e)}"
+                        self._handle_error(error_msg, e)
+                        # 继续处理下一个chunk，而不是中断整个流
+                        
+            except (TypeError, StopIteration) as e:
+                # 处理可迭代错误
+                if isinstance(e, TypeError) and "not iterable" in str(e):
+                    # response不可迭代，可能是错误响应
+                    error_msg = f"API响应不可迭代，可能是错误响应: {str(e)}"
+                else:
+                    error_msg = f"迭代响应时出错: {str(e)}"
+                raise Exception(error_msg) from e
+            except Exception as e:
+                # 其他迭代错误
+                error_msg = f"处理响应流时出错: {str(e)}"
+                raise Exception(error_msg) from e
             
             # 处理缓冲区剩余内容
             if buffer.strip():
@@ -153,6 +173,68 @@ class BaseLLM(ABC):
     def _extract_content_from_response(self, response: Any) -> str:
         """从响应中提取内容"""
         pass
+    
+    def get_next_sentence(self, timeout: float = None) -> Optional[str]:
+        """
+        获取下一个待处理的句子（阻塞版本）
+        
+        Args:
+            timeout: 超时时间（秒）
+            
+        Returns:
+            如果有未处理的句子，返回句子内容，否则返回None
+        """
+        try:
+            return self.sentence_manager.get_next_sentence(timeout)
+        except Exception as e:
+            error_msg = f"获取下一个句子失败: {str(e)}"
+            self._handle_error(error_msg, e)
+            return None
+    
+    def get_next_sentence_in_order(self) -> Optional[str]:
+        """
+        按顺序获取下一个句子（非阻塞版本）
+        
+        Returns:
+            如果有未处理的句子，返回句子内容，否则返回None
+        """
+        try:
+            return self.sentence_manager.get_next_in_order()
+        except Exception as e:
+            error_msg = f"获取下一个句子失败: {str(e)}"
+            self._handle_error(error_msg, e)
+            return None
+    
+    def has_more_sentences(self) -> bool:
+        """
+        检查是否还有未处理的句子
+        
+        Returns:
+            如果还有未处理的句子返回True，否则返回False
+        """
+        try:
+            return self.sentence_manager.has_more_sentences()
+        except Exception as e:
+            error_msg = f"检查句子状态失败: {str(e)}"
+            self._handle_error(error_msg, e)
+            return False
+    
+    def get_all_sentences(self) -> List[str]:
+        """获取所有收集到的句子"""
+        try:
+            return self.sentence_manager.get_all()
+        except Exception as e:
+            error_msg = f"获取句子列表失败: {str(e)}"
+            self._handle_error(error_msg, e)
+            return []
+    
+    def reset_sentence_manager(self):
+        """重置句子管理器"""
+        try:
+            self.sentence_manager.clear()
+        except Exception as e:
+            error_msg = f"重置句子管理器失败: {str(e)}"
+            self._handle_error(error_msg, e)
     
     def _handle_error(self, error_msg: str, exception: Exception = None):
         """
@@ -241,19 +323,10 @@ class BaseLLM(ABC):
         
         return ""
     
-    def get_sentences(self) -> List[str]:
-        """获取所有收集到的句子"""
-        try:
-            return self.sentence_manager.get_all()
-        except Exception as e:
-            error_msg = f"获取句子列表失败: {str(e)}"
-            self._handle_error(error_msg, e)
-            return []
-    
     def print_sentences(self):
         """打印所有收集到的句子"""
         try:
-            sentences = self.get_sentences()
+            sentences = self.get_all_sentences()
             if not sentences:
                 print("没有收集到句子")
                 return
